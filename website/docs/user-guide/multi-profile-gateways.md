@@ -29,6 +29,18 @@ Every profile already gets its own per-platform LaunchAgent
 (`hermes-gateway-<name>.service`). This guide adds the patterns for managing
 them collectively.
 
+## Permissions between profiles
+
+When several profiles run side by side, you may want to control which ones can
+call (assign work to, schedule jobs as, or write into) which others. Even though
+each profile runs as a **separate gateway process**, they all share one
+`~/.hermes` root — so a single `groups.yaml` at that root governs every
+gateway, and the Kanban dispatcher enforces it as the chokepoint no matter which
+gateway process spawns a task. See
+[Profile Permissions (Groups)](./features/profile-permissions.md) for the policy
+format and the `call_profile` tool. Note this is a policy guardrail, not a
+security boundary — all gateways run as the same OS user on the same host.
+
 ## Quick start
 
 ```bash

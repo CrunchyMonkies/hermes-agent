@@ -72,6 +72,11 @@ When Honcho is enabled, `--clone` automatically creates a dedicated AI peer for 
 
 ## Using profiles
 
+> **Calling other profiles?** Profiles can hand work to each other — via the
+> Kanban board, cron jobs, or the `call_profile` tool. To control *which*
+> profiles may call which, see
+> [Profile Permissions (Groups)](./features/profile-permissions.md).
+
 ### Command aliases
 
 Every profile automatically gets a command alias at `~/.local/bin/<name>`:

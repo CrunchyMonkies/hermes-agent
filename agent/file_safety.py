@@ -451,3 +451,37 @@ def get_cross_profile_warning(path: str) -> Optional[str]:
         f"``cross_profile=True``. (Defense-in-depth — not a security "
         f"boundary; the terminal tool can still bypass.)"
     )
+
+
+def get_cross_profile_block(path: str) -> Optional[str]:
+    """Return a HARD-deny message when the central policy forbids this write.
+
+    Unlike :func:`get_cross_profile_warning` (a soft guard the agent can
+    override with ``cross_profile=True``), this consults the
+    ``<root>/groups.yaml`` registry: if the active profile is not permitted
+    to call the target profile, the write is denied and ``cross_profile=True``
+    does NOT bypass it. Returns ``None`` when the write is in-scope, outside
+    Hermes, or when the policy is disabled / permits the call — so existing
+    installs (no ``groups.yaml``) behave exactly as before.
+
+    Still defense-in-depth, not a security boundary: the terminal tool runs
+    as the same OS user and can write these paths directly.
+    """
+    info = classify_cross_profile_target(path)
+    if info is None:
+        return None
+    try:
+        from agent.profile_access import can_call  # local import to avoid cycles
+        if can_call(info["active_profile"], info["target_profile"]):
+            return None
+    except Exception:
+        # Fail open — policy-layer errors never harden behavior unexpectedly.
+        return None
+    return (
+        f"Cross-profile write denied by policy: {info['target_path']} belongs "
+        f"to Hermes profile {info['target_profile']!r}, and profile "
+        f"{info['active_profile']!r} is not permitted to call it by the central "
+        f"registry (<hermes-root>/groups.yaml). This is a policy guardrail that "
+        f"``cross_profile=True`` does NOT bypass — update groups.yaml to grant "
+        f"access. (Not a security boundary; the terminal tool can still bypass.)"
+    )

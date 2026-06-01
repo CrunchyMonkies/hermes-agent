@@ -4754,6 +4754,15 @@ class DispatchResult:
     Reasons: ``"blocker_auth"`` (quota/auth error — also auto-blocked),
     ``"recent_success"`` (completed run within guard window),
     ``"active_pr"`` (GitHub PR URL in a recent comment)."""
+    skipped_policy_denied: list[tuple[str, str, str]] = field(default_factory=list)
+    """Tasks NOT spawned because the cross-profile call policy
+    (``<root>/groups.yaml``) forbids the task's creator from calling its
+    assignee. Each entry is ``(task_id, created_by, assignee)``. The task
+    stays ``ready`` and is re-evaluated (and re-denied) each tick until the
+    policy is changed. This is the unbypassable enforcement chokepoint —
+    it also catches tasks written directly to ``kanban.db`` or created
+    before the policy tightened. Tasks with a NULL ``created_by`` (legacy /
+    CLI-created) are exempt. See ``agent.profile_access``."""
 
 
 # Bounded registry of recently-reaped worker child exits, populated by the
@@ -5837,7 +5846,7 @@ def dispatch_once(
         )
 
     ready_rows = conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, created_by FROM tasks "
         "WHERE status = 'ready' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -5962,6 +5971,50 @@ def dispatch_once(
             # of human-pulled work.
             result.skipped_nonspawnable.append(row["id"])
             continue
+        # Cross-profile call policy (the unbypassable chokepoint). The task's
+        # creator (``created_by``) must be permitted to call its assignee by
+        # the central registry (``<root>/groups.yaml``). This catches tasks
+        # written straight to the DB and tasks created before a policy was
+        # tightened — neither of which the enqueue-time tool checks can see.
+        # A NULL/empty ``created_by`` (legacy / CLI-created) is exempt so
+        # existing boards keep dispatching unchanged.
+        _created_by = row["created_by"] if "created_by" in row.keys() else None
+        if _created_by:
+            try:
+                from agent.profile_access import can_call as _can_call
+                _policy_ok = _can_call(_created_by, row_assignee)
+            except Exception:
+                # Fail open — a policy-layer error must never wedge dispatch.
+                _policy_ok = True
+            if not _policy_ok:
+                result.skipped_policy_denied.append(
+                    (row["id"], str(_created_by), str(row_assignee))
+                )
+                if not dry_run:
+                    try:
+                        # Dedup: only emit once per stuck task rather than every
+                        # tick — the task stays ``ready`` and would otherwise
+                        # flood the event log until the policy changes.
+                        last_kind = conn.execute(
+                            "SELECT kind FROM task_events WHERE task_id = ? "
+                            "ORDER BY id DESC LIMIT 1",
+                            (row["id"],),
+                        ).fetchone()
+                        if last_kind is None or last_kind[0] != "policy_denied":
+                            with write_txn(conn):
+                                _append_event(
+                                    conn, row["id"], "policy_denied",
+                                    {
+                                        "created_by": str(_created_by),
+                                        "assignee": str(row_assignee),
+                                    },
+                                )
+                    except Exception:
+                        _log.debug(
+                            "kanban dispatch: failed to record policy_denied "
+                            "event for task %s", row["id"], exc_info=True,
+                        )
+                continue
         # Per-profile concurrency cap (#21582): even if there's global
         # headroom, refuse to spawn for an assignee that's already at
         # its in-flight cap. Prevents one profile's local model / API
