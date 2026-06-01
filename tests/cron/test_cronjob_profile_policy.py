@@ -63,6 +63,20 @@ class TestCronCreateProfilePolicy:
         ))
         assert res.get("success") is True
 
+    def test_self_profile_exempt_under_deny(self, cron_home):
+        # Scheduling a job as the active profile itself is a self-call and is
+        # exempt even when default may call no one.
+        _write_groups(cron_home, """
+            policies:
+              default: []
+            default_policy: deny
+        """)
+        from tools.cronjob_tools import cronjob
+        res = json.loads(cronjob(
+            action="create", prompt="hi", schedule="every 1h", profile="default"
+        ))
+        assert res.get("success") is True, res
+
     def test_allowed_when_granted(self, cron_home):
         _write_groups(cron_home, """
             policies:

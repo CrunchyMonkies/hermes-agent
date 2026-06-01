@@ -188,6 +188,78 @@ class TestCallProfile:
         assert res.get("status") == "done"
         assert res.get("result") == "ALL DONE"
 
+    def test_sync_blocked_returns_note_not_result(self, kanban_home):
+        # A target that ends up blocked (intervention / failed run) must come
+        # back as a note, not a result — the sync poll's blocked branch.
+        kb, _home = kanban_home
+        from tools.kanban_tools import _handle_call_profile
+
+        stop = threading.Event()
+
+        def blocker():
+            for _ in range(60):
+                if stop.is_set():
+                    return
+                try:
+                    with kb.connect_closing() as conn:
+                        row = conn.execute(
+                            "SELECT id FROM tasks WHERE assignee = ? "
+                            "AND status NOT IN ('done','archived','blocked') LIMIT 1",
+                            ("researcher-a",),
+                        ).fetchone()
+                        if row:
+                            kb.block_task(conn, row["id"], reason="needs a human")
+                            return
+                except Exception:
+                    pass
+                time.sleep(0.2)
+
+        t = threading.Thread(target=blocker, daemon=True)
+        t.start()
+        try:
+            res = json.loads(_handle_call_profile(
+                {"profile": "researcher-a", "goal": "do it",
+                 "wait": True, "timeout_seconds": 20}
+            ))
+        finally:
+            stop.set()
+            t.join(timeout=5)
+
+        assert not res.get("error"), res
+        assert res.get("mode") == "sync"
+        assert res.get("status") == "blocked"
+        assert res.get("note")
+        assert res.get("result") is None
+
+    def test_denied_call_enqueues_nothing(self, kanban_home):
+        kb, home = kanban_home
+        _write_groups(home, """
+            policies:
+              default: []
+            default_policy: deny
+        """)
+        from tools.kanban_tools import _handle_call_profile
+        res = json.loads(_handle_call_profile(
+            {"profile": "researcher-a", "goal": "do it"}
+        ))
+        assert res.get("error")
+        # Denial happens before enqueue, so the board must be untouched.
+        with kb.connect_closing() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE assignee = ?",
+                ("researcher-a",),
+            ).fetchone()
+        assert row["n"] == 0
+
+    def test_blank_profile_or_goal_is_rejected(self, kanban_home):
+        from tools.kanban_tools import _handle_call_profile
+        assert json.loads(_handle_call_profile(
+            {"profile": "   ", "goal": "g"}
+        )).get("error")
+        assert json.loads(_handle_call_profile(
+            {"profile": "researcher-a", "goal": "   "}
+        )).get("error")
+
 
 # ---------------------------------------------------------------------------
 # Site D — cross-profile write hard block (policy beats cross_profile=True)
@@ -244,3 +316,24 @@ class TestCrossProfileWriteHardBlock:
         ))
         assert not res.get("error"), res
         assert target.read_text() == "user-directed"
+
+    def test_patch_tool_also_hard_blocked(self, two_profile_home):
+        # The second wired call site (patch_tool) must enforce the same hard
+        # block — cross_profile=True cannot bypass a denying policy.
+        root, _coder, other = two_profile_home
+        (root / "groups.yaml").write_text(textwrap.dedent("""
+            policies:
+              coder: []
+            default_policy: deny
+        """))
+        from tools.file_tools import patch_tool
+        target = other / "skills" / "x" / "SKILL.md"
+        original = target.read_text()
+        res = json.loads(patch_tool(
+            mode="replace", path=str(target),
+            old_string="name: x", new_string="name: hijacked",
+            cross_profile=True,
+        ))
+        assert res.get("error"), "policy block must beat cross_profile=True in patch_tool"
+        assert "policy" in res["error"].lower()
+        assert target.read_text() == original  # untouched
