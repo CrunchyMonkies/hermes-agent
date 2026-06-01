@@ -19,6 +19,8 @@ The board has two front doors, both backed by the same `~/.hermes/kanban.db`:
 
 Both surfaces route through the same `kanban_db` layer, so reads see a consistent view and writes can't drift. The rest of this page shows CLI examples because they're easy to copy-paste, but every CLI verb has a tool-call equivalent the model uses.
 
+> **Cross-profile permissions.** If you've defined a [profile permission policy](./profile-permissions.md) (`groups.yaml`), task `assignee`s are governed by it: a profile can only assign tasks to profiles it's allowed to call. The check runs both when a task is created and — as the unbypassable chokepoint — when the dispatcher spawns it, so policy-denied tasks are parked (`skipped_policy_denied`) rather than run. The high-level `call_profile` tool wraps this enqueue + permission check in one call.
+
 This is the shape that covers the workloads `delegate_task` can't:
 
 - **Research triage** — parallel researchers + analyst + writer, human-in-the-loop.

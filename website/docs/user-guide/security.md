@@ -310,6 +310,24 @@ hermes pairing clear-pending
 - `{platform}-approved.json` — approved users
 - `_rate_limits.json` — rate limit and lockout tracking
 
+## Cross-Profile Call Permissions
+
+Hermes profiles can hand work to each other (Kanban assignment, cron jobs that
+run as another profile, the `call_profile` tool, and cross-profile writes). A
+central `groups.yaml` registry at the Hermes root lets you declare which
+profiles may call which — see
+[Profile Permissions (Groups)](./features/profile-permissions.md) for the full
+policy format.
+
+**This is a policy guardrail, not a security boundary.** Every profile's gateway
+runs as the **same OS user on the same host**, so a determined or compromised
+profile can bypass the policy via the terminal tool (`hermes -p other`), by
+writing `kanban.db` directly, or by editing `groups.yaml` itself. It is designed
+to prevent *accidental* and *casual* cross-profile calls and to make intent
+explicit — the same philosophy as the cross-profile write soft-guard. Do not
+rely on it to sandbox a hostile profile; for that, run profiles under separate
+OS users or hosts.
+
 ## Container Isolation
 
 When using the `docker` terminal backend, Hermes applies strict security hardening to every container.

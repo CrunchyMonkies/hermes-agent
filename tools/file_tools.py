@@ -289,6 +289,26 @@ def _check_cross_profile_path(filepath: str, task_id: str = "default") -> str | 
     return get_cross_profile_warning(resolved)
 
 
+def _check_cross_profile_block(filepath: str, task_id: str = "default") -> str | None:
+    """Return a HARD-deny string when the central policy forbids this write.
+
+    Unlike :func:`_check_cross_profile_path` (soft, bypassable with
+    ``cross_profile=True``), this consults ``<root>/groups.yaml`` and is
+    enforced unconditionally — ``cross_profile=True`` cannot bypass it.
+    Returns ``None`` when the policy is disabled or permits the write, so
+    installs without a registry are unaffected. Fails open on import error.
+    """
+    try:
+        from agent.file_safety import get_cross_profile_block
+    except Exception:
+        return None
+    try:
+        resolved = str(_resolve_path_for_task(filepath, task_id))
+    except (OSError, ValueError):
+        resolved = filepath
+    return get_cross_profile_block(resolved)
+
+
 def _is_expected_write_exception(exc: Exception) -> bool:
     """Return True for expected write denials that should not hit error logs."""
     if isinstance(exc, PermissionError):
@@ -959,6 +979,11 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     sensitive_err = _check_sensitive_path(path, task_id)
     if sensitive_err:
         return tool_error(sensitive_err)
+    # Hard policy block is checked unconditionally — ``cross_profile=True``
+    # opts out of the soft guard below, never the central-registry policy.
+    cross_block = _check_cross_profile_block(path, task_id)
+    if cross_block:
+        return tool_error(cross_block)
     if not cross_profile:
         cross_warning = _check_cross_profile_path(path, task_id)
         if cross_warning:
@@ -1061,6 +1086,10 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
         sensitive_err = _check_sensitive_path(_p, task_id)
         if sensitive_err:
             return tool_error(sensitive_err)
+        # Hard policy block is unconditional — not bypassable via cross_profile.
+        cross_block = _check_cross_profile_block(_p, task_id)
+        if cross_block:
+            return tool_error(cross_block)
         if not cross_profile:
             cross_warning = _check_cross_profile_path(_p, task_id)
             if cross_warning:

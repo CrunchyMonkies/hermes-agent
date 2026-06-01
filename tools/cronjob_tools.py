@@ -16,6 +16,44 @@ from hermes_constants import display_hermes_home
 
 logger = logging.getLogger(__name__)
 
+
+def _active_profile_name() -> str:
+    """Caller identity for cross-profile permission checks (from HERMES_HOME)."""
+    import os
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+        return get_active_profile_name()
+    except Exception:
+        return os.environ.get("HERMES_PROFILE") or "default"
+
+
+def _deny_cross_profile_cron(profile: Optional[str]) -> Optional[str]:
+    """Return a ``tool_error`` when policy forbids running a job *as* ``profile``.
+
+    A cron job with a ``profile`` set runs under that profile's config/.env —
+    a cross-profile invocation. Returns ``None`` when the profile is unset,
+    equal to the caller (self), or permitted by the central registry. Fails
+    open on any policy-layer error.
+    """
+    if profile is None:
+        return None
+    target = str(profile).strip()
+    if not target:
+        return None  # empty string clears the field — not a cross-profile call
+    caller = _active_profile_name()
+    try:
+        from agent.profile_access import can_call
+        if can_call(caller, target):
+            return None
+    except Exception:
+        return None
+    return tool_error(
+        f"Permission denied: profile {caller!r} may not schedule jobs that run "
+        f"as {target!r}. Update <hermes-root>/groups.yaml to grant access.",
+        success=False,
+    )
+
+
 # Import from cron module (will be available when properly installed)
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -487,6 +525,12 @@ def cronjob(
                             success=False,
                         )
 
+            # Cross-profile permission gate: a job that runs as another
+            # profile is a cross-profile invocation (enqueue-time check).
+            cron_denied = _deny_cross_profile_cron(profile)
+            if cron_denied is not None:
+                return cron_denied
+
             job = create_job(
                 prompt=prompt or "",
                 schedule=schedule,
@@ -638,6 +682,11 @@ def cronjob(
                 # otherwise pass raw — update_job() validates / normalizes.
                 updates["workdir"] = _normalize_optional_job_value(workdir) or None
             if profile is not None:
+                # Cross-profile permission gate (enqueue-time). Empty string
+                # clears the field and is exempt (handled inside the helper).
+                cron_denied = _deny_cross_profile_cron(profile)
+                if cron_denied is not None:
+                    return cron_denied
                 # Empty string clears the field (restores old behaviour);
                 # otherwise pass raw — update_job() validates / normalizes.
                 updates["profile"] = _normalize_optional_job_value(profile) or None

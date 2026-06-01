@@ -46,6 +46,39 @@ KANBAN_LIST_DEFAULT_LIMIT = 50
 KANBAN_LIST_MAX_LIMIT = 200
 
 
+def _active_profile_name() -> str:
+    """Caller identity for cross-profile permission checks.
+
+    The profile this agent is running as, inferred from ``HERMES_HOME``.
+    Falls back to ``HERMES_PROFILE`` / ``"default"`` so the check never
+    raises into the tool path.
+    """
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+        return get_active_profile_name()
+    except Exception:
+        return os.environ.get("HERMES_PROFILE") or "default"
+
+
+def _deny_cross_profile_call(caller: str, callee: str, *, verb: str) -> Optional[str]:
+    """Return a ``tool_error`` payload when policy forbids ``caller -> callee``.
+
+    Returns ``None`` when allowed (policy disabled, self-call, or permitted).
+    ``verb`` is folded into the message, e.g. ``"assign tasks to"``.
+    """
+    try:
+        from agent.profile_access import can_call
+        if can_call(caller, callee):
+            return None
+    except Exception:
+        # Fail open — never block on a policy-layer error.
+        return None
+    return tool_error(
+        f"Permission denied: profile {caller!r} may not {verb} {callee!r}. "
+        f"Update the central registry at <hermes-root>/groups.yaml to grant access."
+    )
+
+
 def _profile_has_kanban_toolset() -> bool:
     # Uses load_config() which has mtime-based caching, so this adds
     # negligible overhead. The check_fn results are further TTL-cached
@@ -735,6 +768,13 @@ def _handle_create(args: dict, **kw) -> str:
             "assignee is required — name the profile that should execute this "
             "task (the dispatcher will only spawn tasks with an assignee)"
         )
+    # Cross-profile permission gate (enqueue-time, for fast agent feedback).
+    # The dispatcher re-checks at spawn time (the unbypassable chokepoint).
+    denied = _deny_cross_profile_call(
+        _active_profile_name(), str(assignee), verb="assign tasks to"
+    )
+    if denied is not None:
+        return denied
     body = args.get("body")
     parents = args.get("parents") or []
     tenant = args.get("tenant") or os.environ.get("HERMES_TENANT")
@@ -810,6 +850,115 @@ def _handle_create(args: dict, **kw) -> str:
     except Exception as e:
         logger.exception("kanban_create failed")
         return tool_error(f"kanban_create: {e}")
+
+
+def _call_profile_poll(task_id: str, target: str, timeout_seconds: int,
+                       board: Optional[str]) -> str:
+    """Block until ``task_id`` reaches a terminal state or ``timeout_seconds``.
+
+    Returns the target profile's ``result`` on completion, a note on a
+    blocked/failed outcome, or — on timeout — the task id so the caller can
+    follow up later ("deal with it later" is just a timed-out wait).
+    """
+    import time
+
+    poll_interval = 3.0
+    deadline = time.time() + max(1, int(timeout_seconds))
+    while True:
+        try:
+            kb, conn = _connect(board=board)
+            try:
+                task = kb.get_task(conn, task_id)
+            finally:
+                conn.close()
+        except Exception as e:
+            return tool_error(f"call_profile: polling failed: {e}", task_id=task_id)
+
+        status = task.status if task else None
+        if status in ("done", "archived"):
+            return _ok(
+                task_id=task_id, assignee=target, status=status, mode="sync",
+                result=(task.result if task else None),
+            )
+        if status == "blocked":
+            return _ok(
+                task_id=task_id, assignee=target, status="blocked", mode="sync",
+                note=(
+                    "Target task is blocked (needs intervention or a failed run). "
+                    "Inspect with kanban_show and unblock if appropriate."
+                ),
+            )
+        if time.time() >= deadline:
+            return _ok(
+                task_id=task_id, assignee=target, status=status, mode="async",
+                note=(
+                    f"Still running after {int(timeout_seconds)}s — returning the "
+                    f"task id so you can check later with kanban_show. (If no "
+                    f"dispatcher is running for {target!r}, the task will not "
+                    f"progress until one is.)"
+                ),
+            )
+        time.sleep(poll_interval)
+
+
+def _handle_call_profile(args: dict, **kw) -> str:
+    """Call another profile asynchronously (optionally blocking for the result).
+
+    Permission-checked thin wrapper over the kanban enqueue+dispatch path:
+    the target profile picks the task up via the shared board. With
+    ``wait=true`` the caller blocks and polls until the task completes (or
+    a ``timeout_seconds`` cap elapses, degrading back to async).
+    """
+    profile = args.get("profile")
+    if not profile or not str(profile).strip():
+        return tool_error("profile is required — the target profile to call")
+    goal = args.get("goal")
+    if not goal or not str(goal).strip():
+        return tool_error("goal is required — a short objective/title for the call")
+
+    caller = _active_profile_name()
+    try:
+        from hermes_cli.profiles import normalize_profile_name
+        target = normalize_profile_name(str(profile))
+    except Exception:
+        target = str(profile).strip()
+
+    denied = _deny_cross_profile_call(caller, target, verb="call")
+    if denied is not None:
+        return denied
+
+    # Enqueue via the same path kanban_create uses, so the dispatcher's
+    # spawn-time policy re-check (the hard chokepoint) still applies.
+    create_args: dict = {
+        "title": str(goal).strip(),
+        "assignee": target,
+        "body": args.get("body"),
+        "board": args.get("board"),
+    }
+    if args.get("priority") is not None:
+        create_args["priority"] = args.get("priority")
+
+    created = _handle_create(create_args)
+    try:
+        payload = json.loads(created)
+    except Exception:
+        return created
+    if payload.get("error") or not payload.get("task_id"):
+        return created  # surface the enqueue error verbatim
+    task_id = payload["task_id"]
+
+    if not _parse_bool_arg(args, "wait")[0]:
+        return _ok(
+            task_id=task_id, assignee=target, status=payload.get("status"),
+            mode="async",
+        )
+
+    timeout_seconds = args.get("timeout_seconds")
+    try:
+        timeout_seconds = int(timeout_seconds) if timeout_seconds is not None else 300
+    except (TypeError, ValueError):
+        timeout_seconds = 300
+    return _call_profile_poll(task_id, target, timeout_seconds, args.get("board"))
 
 
 def _handle_unblock(args: dict, **kw) -> str:
@@ -1400,6 +1549,80 @@ registry.register(
     handler=_handle_unblock,
     check_fn=_check_kanban_orchestrator_mode,
     emoji="▶",
+)
+
+CALL_PROFILE_SCHEMA = {
+    "name": "call_profile",
+    "description": (
+        "Call another Hermes profile to do work. This enqueues a task for "
+        "the target profile via the shared board; the target's dispatcher "
+        "picks it up and runs it under that profile (its own config, skills, "
+        "memories). Governed by the central permission registry "
+        "(<hermes-root>/groups.yaml) — you can only call profiles you are "
+        "permitted to call.\n\n"
+        "By default the call is fire-and-forget: it returns a task id "
+        "immediately and you can check progress later with kanban_show. "
+        "Pass wait=true to block until the target finishes and get its "
+        "result inline; if it doesn't finish within timeout_seconds the call "
+        "degrades back to async and returns the task id to follow up on."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "profile": {
+                "type": "string",
+                "description": "Target profile name to call (required).",
+            },
+            "goal": {
+                "type": "string",
+                "description": (
+                    "Short objective / task title for the call (required)."
+                ),
+            },
+            "body": {
+                "type": "string",
+                "description": (
+                    "Full instructions, spec, acceptance criteria, and links. "
+                    "The target profile reads this as its task context."
+                ),
+            },
+            "priority": {
+                "type": "integer",
+                "description": (
+                    "Dispatcher tiebreaker — higher is picked sooner."
+                ),
+            },
+            "wait": {
+                "type": "boolean",
+                "description": (
+                    "If true, block and poll until the target completes, "
+                    "returning its result. Default false (fire-and-forget)."
+                ),
+            },
+            "timeout_seconds": {
+                "type": "integer",
+                "description": (
+                    "Max seconds to block when wait=true (default 300). On "
+                    "timeout the call returns the task id so you can check "
+                    "later — it does not cancel the target."
+                ),
+            },
+            "board": {
+                "type": "string",
+                "description": "Optional board override.",
+            },
+        },
+        "required": ["profile", "goal"],
+    },
+}
+
+registry.register(
+    name="call_profile",
+    toolset="kanban",
+    schema=CALL_PROFILE_SCHEMA,
+    handler=_handle_call_profile,
+    check_fn=_check_kanban_orchestrator_mode,
+    emoji="📞",
 )
 
 registry.register(
